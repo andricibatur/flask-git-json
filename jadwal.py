@@ -3028,5 +3028,286 @@ def teks_item(k, ulang=False):
     return bersih[:1] + kepala + bersih[1:]
 
 
+# ===== PATCH v4 (dokumentasi runtut + nominal 3 digit) : MULAI =====
+# ----------------------------------------------------------------------
+# 1. NOMINAL: angka polos 3 digit ikut dijumlah, lokasi bebas dalam baris
+# ----------------------------------------------------------------------
+MIN_DIGIT_POLOS = 3             # angka polos baru dijumlah jika >= segini digit
+RENTANG_TAHUN = (2020, 2035)    # angka 4 digit di rentang ini dianggap tahun
+
+# angka diikuti satuan ini = takaran/jumlah, BUKAN uang (500 gr, 250 ml, 100 pcs)
+SATUAN_BUKAN_UANG = ("kg|gr|gram|g|ons|mg|ml|l|ltr|liter|cm|mm|m|km|watt|w|mah|gb|mb|"
+                     "persen|hari|jam|menit|detik|orang|kali|pcs|pc|buah|biji|butir|lembar|"
+                     "bungkus|bks|pak|sak|ikat|botol|kotak|karung|porsi|bulan|tahun|minggu")
+POLA_SATUAN_SETELAH = re.compile(r"\s*(?:%|(?:" + SATUAN_BUKAN_UANG + r")\b)", re.I)
+# angka sesudah penanda nomor (id 123, no. 305, lantai 120, #123) bukan uang
+POLA_PENANDA_NOMOR = re.compile(
+    r"(?:\b(?:id|no|nomor|lantai|lt|tgl|jl|rt|rw|blok|kamar)\.?\s*|#)$", re.I)
+
+# Beda dari versi lama: ':' sebelum angka diizinkan ("harga:5000"),
+# kecuali jam (07:30). Posisi awal / tengah / akhir baris sama-sama dikenali.
+POLA_NOMINAL = re.compile(
+    r"(?<![\w/.,-])(?<!\d:)"
+    r"(?P<rp>rp\.?\s*)?"
+    r"(?P<n>\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?)"
+    r"(?P<sat>\s*(?:rb|ribu|jt|juta|k)\b)?"
+    r"(?![\w/]|:\d)",
+    re.I,
+)
+
+
+def hitung_nominal(teks):
+    """-> (total, jumlah nominal yang dihitung)"""
+    total, jumlah = 0.0, 0
+    for baris in (teks or "").splitlines():
+        if re.match(r"\s*(sub)?total\b", baris, re.I):
+            continue
+        for m in POLA_NOMINAL.finditer(baris):
+            rp, angka = m.group("rp"), m.group("n")
+            sat = (m.group("sat") or "").strip().lower()
+            grup = POLA_GRUP.fullmatch(angka) is not None
+            nilai = float(re.sub(r"[.,]", "", angka)) if grup else float(angka.replace(",", "."))
+            if sat:
+                nilai *= 1_000_000 if sat in ("jt", "juta") else 1000
+            elif not (rp or grup):
+                # ---- angka polos: banyak pengaman supaya bukan angka biasa ----
+                if re.search(r"[.,]", angka):
+                    continue                              # desimal: 1,5 / 2.5
+                if len(angka) < MIN_DIGIT_POLOS or angka.startswith("0"):
+                    continue                              # 1-2 digit / telepon
+                if len(angka) == 4 and RENTANG_TAHUN[0] <= int(angka) <= RENTANG_TAHUN[1]:
+                    continue                              # kemungkinan tahun
+                if POLA_SATUAN_SETELAH.match(baris, m.end()):
+                    continue                              # 500 gr, 250 ml, 100 pcs
+                if POLA_PENANDA_NOMOR.search(baris[:m.start()]):
+                    continue                              # id 123, no 305, #123
+            if nilai <= 0:
+                continue
+            total += nilai
+            jumlah += 1
+    return int(round(total)), jumlah
+
+
+# ----------------------------------------------------------------------
+# 2. DOKUMENTASI: runtut, dipisah baris kosong per kategori perintah
+# ----------------------------------------------------------------------
+BANTUAN = """
+BANTUAN JADWAL CETAK
+(ketik huruf menu atau kata lengkapnya)
+
+[1] SEHARI-HARI
+ h        hari ini + terlewat (rinci)
+ c        cetak ke RawBT (1x sehari)
+ c 12     cetak satu ID saja
+ cu       cetak ulang (pilih ID)
+ cu 12    cetak ulang ID 12
+ Aturan cetak:
+  - 1 jadwal dicetak 1x per hari
+  - terlewat ikut cetak tiap kelipatan
+    4 hari (4, 8, 12, ...); di kertas
+    ada tulisan besar TERLEWAT N HARI
+  - c 12 boleh kapan saja
+  - cu tidak kena aturan 1x/hari
+  - terlewat > BATAS_TELAT_HARI hari
+    (atas file) ditutup otomatis
+  - tunda (12t) ke besok: besok tercetak
+    sebagai jadwal hari itu
+
+[2] KODE DI KERTAS (ketik di sini)
+ 12            SELESAI (+ catatan: 12 lunas)
+ 12 25rb       SELESAI jadwal nabung,
+               nominal lain hari itu
+ 12t [N]       TUNDA N hari dari hari ini
+               (bawaan 1)
+ 12m [N|HH:MM] MUNDUR N jam dari sekarang
+               (bawaan 1) / ke jam tertentu
+ 12b           BATAL (hanya yang ini)
+ 12x           STOP seluruh seri
+
+[3] AGENDA
+ d        terlewat | hari ini | besok |
+          minggu depan (lusa s/d H+7)
+ d semua  semua jadwal per proyek
+ r        jadwal berulang + kapan
+          muncul berikutnya
+ ID '-' = belum punya ID, baru dapat ID
+ pada harinya. [Rp ...] = total isi.
+
+[4] TAMBAH JADWAL
+ t        dipandu (ditanya satu-satu;
+          proyek ditanya setelah judul)
+ Atau langsung ketik 1 baris, pisah #:
+  Judul#isi#mulai#ulang#sampai#jam#proyek#nabung
+ Urutan TETAP. Kolom kosong tetap
+ ditulis tanda # nya.
+ isi    : pisahkan baris dengan ;
+ mulai  : h0 hari ini | h1 besok | h2...
+          atau tanggal 10/3/26
+          (kosong = hari ini)
+ ulang  : h7 tiap 7 hari | M2 tiap 2 minggu
+          b1 tiap bulan | t1 tiap tahun
+          sen,rab = nama hari
+          (kosong = sekali)
+ sampai : tanggal berakhir, mis. 10/3/27
+          (kosong = tanpa akhir)
+ jam    : 07:30 (kosong = 08:00)
+ proyek : nama / nomor proyek (_ = spasi)
+ nabung : Nama:nominal, mis. Andri:20rb
+ Tag di judul: @Proyek  $Nama:20rb
+ PERHATIAN:
+  - jangan tulis ## setelah judul kalau
+    isi mau diisi: isi bisa masuk kolom
+    mulai (error 'Mulai ... tidak dikenal')
+  - h10 di kolom ULANG = tiap 10 hari
+  - h10 di kolom MULAI = 10 hari lagi
+ Contoh:
+  Bayar listrik#lunas sebelum tgl 20#h0#b1
+  Belanja#gula 15rb; telur 28rb#h0
+  Siram kebun##h0#h1
+  Rapat tim#ruang A#h1#sen,rab#10/3/27#09:00
+  Pepes Tahu#tahu 9000;jamur 3000#h0#h10###Lauk Pauk
+
+[5] BULK (b) - banyak jadwal sekaligus
+ 1 baris = 1 jadwal, format sama dengan
+ TAMBAH JADWAL di atas.
+ Menu : ketik b, tempel baris, akhiri
+        baris kosong / ketik selesai.
+ File : python jadwal.py bulk file.txt
+        python jadwal.py bulk < file.txt
+ Aturan:
+  - baris awali # = komentar (dilewati)
+  - baris kosong dilewati
+  - baris dobel otomatis dilewati
+  - baris terakhir file harus diakhiri Enter
+ Kalau ditolak, cek:
+  1. jumlah # tiap baris (jangan ##)
+  2. kolom 3 (mulai) harus h0/h1/tanggal
+  3. kolom 4 (ulang): h10 = tiap 10 hari
+ Salah masuk?
+  ub          batalkan bulk TERAKHIR
+  ub list     daftar batch
+  ub 3        batalkan batch no 3
+  ub id 40-70 hapus rentang no jadwal
+ Selalu tampil daftar + konfirmasi y/n.
+
+[6] UBAH & KELOLA JADWAL
+ u [no]   ubah jadwal. Pilih nomor:
+          1 judul | 2 jam | 3 mulai
+          4 ulang | 5 akhir | 6 isi
+          7 proyek | 8 nabung
+          9 aktifkan lagi (jika berhenti)
+          Bisa beberapa kali berturut-turut,
+          Enter kosong = selesai.
+ i [no]   lihat / ganti / tambah /
+          kosongkan isi (catatan)
+ s [no]   stop jadwal (riwayat tetap)
+ k [no]   hapus TOTAL + riwayat (y/n)
+ Ubah mulai/ulang/akhir: kemunculan
+ menunggu yang tak cocok dibatalkan,
+ jadwal dihitung ulang dari hari ini.
+ Ubah jam: kemunculan menunggu yang belum
+ digeser ikut jam baru.
+ Tanpa nomor: daftar tampil lalu ditanya.
+
+[7] ISI JADWAL & TOTAL OTOMATIS
+ Isi: Enter = baris baru, baris kosong =
+ selesai (lewat t atau i).
+ DIJUMLAH:
+  Rp5000, Rp 5.000, 5.000
+  15rb, 15 ribu, 15k, 1,5jt, 2 juta
+  angka polos 3 digit ke atas:
+  500, 5000, 150000
+  Posisi bebas, awal/tengah/akhir baris:
+   baterai 1 pcs 5000
+   5000 baterai
+   harga:5000
+   tahu 2 bungkus 9000
+ TIDAK DIJUMLAH:
+  1-2 digit: 3, 2 kali, lantai 12
+  tahun 2020-2035 (RENTANG_TAHUN)
+  jam 07:30, tanggal 10/3/26, pecahan 1/4
+  desimal tanpa rb/jt: 1,5 | 2.5
+  nomor telepon / angka berawalan 0
+  angka + satuan: 500 gr, 250 ml,
+  2 kg, 100 pcs, 10 bungkus
+  angka setelah id/no/lantai/tgl/#
+  baris yang diawali 'total'
+ Tips: harga yang mirip tahun/bentrok
+ (mis. 2025) tulis 2025rb atau Rp2025.
+ Total tampil di layar dan di kertas.
+ Tiap baris di kertas diberi tanda depan
+ (PENANDA_ISI di atas file); penanda yang
+ diketik sendiri (-, *, 1.) dipakai apa adanya.
+
+[8] LAPORAN
+ l [no]        laporan per jadwal
+ l 3 cetak     cetak laporan jadwal 3
+ l cetak       cetak semua
+ e [N]         jadwal selesai/berhenti +
+               N kejadian selesai terakhir
+               (bawaan 15)
+ y [no] [tgl]  daur ulang: salin jadwal lama
+               jadi jadwal baru (riwayat lama
+               tetap). y 7 b = mulai besok
+ y             tampil daftar selesai/berhenti
+               lalu tanya nomor
+
+[9] PROYEK (p)
+ p              daftar proyek (jadwal,
+                aktif, menunggu, selesai)
+ p 1 / p Rumah  ISI proyek: perlu dikerjakan,
+                akan datang, berulang, sekali,
+                selesai + isi catatan
+ p 1 lap        laporan ringkas
+ p 1 cetak      cetak ke RawBT
+ p 0            jadwal tanpa proyek
+ pd             semua jadwal per proyek
+ p atur 3,5,7-9 1   pindahkan jadwal ke
+                    proyek no 1
+ p atur 3 -     lepas proyek
+ p ganti 1 Kebun Cabai
+                ganti nama (nama yang sudah
+                ada = digabung)
+ Tag @1 di judul = proyek nomor 1,
+ @Kebun_Cabai = 'Kebun Cabai'.
+ Ketik ID (12) jadwal berproyek: langsung
+ tampil ringkasan proyeknya.
+ Jadwal baru / bulk tanpa proyek langsung
+ diingatkan.
+
+[10] TABUNGAN (tb)
+ Jadwal nabung = jadwal biasa + nama
+ tabungan + nominal setor. Buat lewat t,
+ atau:
+  Nabung harian $Andri:20rb##h0#h1
+  Nabung umroh $Dana_Umroh:50rb##h0#b1
+ (_ = spasi)
+ 12            SELESAI + setoran masuk
+ 12 25rb       nominal lain hari itu
+               (nominal 0 = wajib ditulis)
+ 12b / 12t     tidak menambah tabungan
+ tb            ringkasan semua nama + total
+ tb Andri / tb 1   rinci: saldo, per bulan,
+                   jadwal, riwayat
+ tb Andri cetak    cetak laporan
+ tb setor Andri 50rb [ket]  setor luar jadwal
+ tb tarik Andri 20rb [ket]  ambil tabungan
+ tb hapus 31   hapus transaksi no 31
+ Setoran tetap tersimpan walau jadwalnya
+ dihapus.
+
+[11] LAINNYA
+ m        menu | ?  bantuan | q  keluar
+ Enter kosong = tampilkan menu.
+ u, i, s, k, l boleh diikuti nomor:
+  u 3 | i 3 | s 3 | k 3 | l 3 cetak
+ Di terminal (alias):
+  python jadwal.py cetak
+  python jadwal.py 'Nabung $Andri:20rb##h0#h1'
+ Tanda $ di terminal wajib dalam kutip
+ tunggal.
+"""
+# ===== PATCH v4 : AKHIR =====
+
 if __name__ == "__main__":
     main()
