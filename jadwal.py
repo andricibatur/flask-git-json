@@ -2996,5 +2996,37 @@ PROYEK v2
 """
 
 
+
+# ======================================================================
+# == PATCH proyek-besar v1 ==
+# Nama proyek dicetak BESAR di paling atas kertas tiap jadwal.
+# ======================================================================
+PROYEK_BESAR = True          # False = kembali seperti semula ("Proyek :" di bawah jam)
+
+_teks_item_v2 = teks_item
+
+
+def teks_item(k, ulang=False):
+    out = _teks_item_v2(k, ulang)
+    nama = (kol(k, "proyek") or "").strip()
+    if not (PROYEK_BESAR and nama):
+        return out
+    # baris "Proyek : ..." (dan sambungannya) dibuang, karena sudah besar di atas
+    bersih, buang = [], False
+    for b in out:
+        if b.startswith("Proyek : "):
+            buang = True
+            continue
+        if buang and b.startswith(" " * 9):
+            continue
+        buang = False
+        bersih.append(b)
+    teks = nama.upper()
+    kepala = teks_besar(teks, "2x2" if len(teks) <= LEBAR // 2 else "1x2")
+    kepala.append("=" * LEBAR)
+    # ===== / NAMA PROYEK / ===== / (TERLEWAT) / ID / JUDUL ...
+    return bersih[:1] + kepala + bersih[1:]
+
+
 if __name__ == "__main__":
     main()
